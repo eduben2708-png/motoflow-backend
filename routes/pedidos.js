@@ -4,9 +4,10 @@ const pool = require('../config/database');
 const { lunesDeEstaSemana } = require('../utils/bloqueo');
 const { enviarPushAUsuario } = require('../utils/push');
 
-// Horario de atención: fuera de estos horarios no se aceptan pedidos
-// nuevos. Los pedidos que ya estaban en curso (asignados, en camino, etc.)
-// siguen su trámite normal — esto solo bloquea la creación de pedidos.
+// Horario de atención: de lunes a sábado, de 07:30 a 17:30 (hora de Paraguay).
+// Fuera de ese horario (y los domingos) no se aceptan pedidos nuevos. Los
+// pedidos que ya estaban en curso (asignados, en camino, etc.) siguen su
+// trámite normal — esto solo bloquea la creación de pedidos.
 const HORA_APERTURA_MINUTOS = 7 * 60 + 30; // 07:30
 const HORA_CIERRE_MINUTOS = 17 * 60 + 30; // 17:30
 
@@ -23,18 +24,23 @@ function horaActualEnParaguay() {
   return hora * 60 + minuto;
 }
 
+function esDomingoEnParaguay() {
+  const dia = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Asuncion', weekday: 'short' }).format(new Date());
+  return dia === 'Sun';
+}
+
 function dentroDelHorarioDeServicio() {
+  if (esDomingoEnParaguay()) return false;
   const minutosActuales = horaActualEnParaguay();
   return minutosActuales >= HORA_APERTURA_MINUTOS && minutosActuales < HORA_CIERRE_MINUTOS;
 }
 
-// Interruptor para activar/desactivar el bloqueo de horario sin tener que
-// tocar código: mientras se están haciendo pruebas conviene poder crear
-// pedidos a cualquier hora. Cuando esté todo listo para el lanzamiento,
-// alcanza con agregar HORARIO_ATENCION_ACTIVO=true en las variables de
-// entorno de Render (sin volver a tocar este archivo).
+// Interruptor del bloqueo de horario. Ahora viene ENCENDIDO por defecto. Para
+// apagarlo (por ejemplo, para hacer pruebas a cualquier hora) alcanza con
+// agregar HORARIO_ATENCION_ACTIVO=false en las variables de entorno de
+// Render, sin volver a tocar este archivo.
 function horarioDeAtencionActivo() {
-  return process.env.HORARIO_ATENCION_ACTIVO === 'true';
+  return process.env.HORARIO_ATENCION_ACTIVO !== 'false';
 }
 
 function calcularDetalleTarifa(distanciaKm) {
@@ -532,11 +538,11 @@ router.post('/', async (req, res) => {
   try {
     // Se valida el horario ANTES que cualquier otra cosa: no tiene sentido
     // seguir calculando tarifas si de entrada no se va a aceptar el pedido.
-    // Mientras HORARIO_ATENCION_ACTIVO no esté en "true" en Render, este
+    // Si HORARIO_ATENCION_ACTIVO está en "false" en Render, este
     // bloqueo queda desactivado (para poder probar a cualquier hora).
     if (horarioDeAtencionActivo() && !dentroDelHorarioDeServicio()) {
       return res.status(403).json({
-        error: 'Fuera de horario de atención: el servicio funciona de 07:30 a 17:30 hs.'
+        error: 'Fuera de horario de atención: recibimos pedidos de lunes a sábado, de 07:30 a 17:30 hs.'
       });
     }
 
