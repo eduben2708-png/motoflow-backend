@@ -53,7 +53,12 @@ function calcularMontos(pedidos) {
   const tarifaEfectivo = pedidosEfectivo.reduce((total, pedido) => total + servicioDe(pedido), 0);
   const comisionEncargoEfectivo = pedidosEfectivo.reduce((total, pedido) => total + Number(pedido.comision_encargo || 0), 0);
   const porcentajeEmpresa = 1 - PORCENTAJE_REPARTIDOR;
-  const efectivoCobrado = Math.round(tarifaEfectivo * porcentajeEmpresa) + comisionEncargoEfectivo;
+  // Promo de clientes nuevos: el cliente pagó menos (tarifa_servicio y recargo_centro
+  // quedan completos, el 80/20 se calcula sobre eso, y el descuento lo absorbe JM). En
+  // efectivo, el repartidor cobró esa diferencia de menos: se resta de lo que tiene que
+  // rendir, y si da negativo es JM quien le debe a él.
+  const descuentoPromoEfectivo = pedidosEfectivo.reduce((total, pedido) => total + Number(pedido.descuento_promo || 0), 0);
+  const efectivoCobrado = Math.round(tarifaEfectivo * porcentajeEmpresa) + comisionEncargoEfectivo - descuentoPromoEfectivo;
 
   // Para saber quién le debe a quién NO hay que comparar contra el 80% de TODO lo
   // facturado: en los pedidos que el repartidor cobró en efectivo, él ya se quedó con
@@ -82,7 +87,7 @@ async function calcularResumen(conn, repartidorId, fechaDesde, fechaHasta) {
   const hastaValida = fechaHasta || new Date().toISOString().slice(0, 19).replace('T', ' ');
 
   const [pedidos] = await conn.query(
-    `SELECT id, tarifa_servicio, recargo_centro, monto_compra, comision_encargo, tipo_pago,
+    `SELECT id, tarifa_servicio, recargo_centro, descuento_promo, monto_compra, comision_encargo, tipo_pago,
             pago_servicio_retiro, forma_pago_servicio, fecha_creacion
      FROM pedidos
      WHERE repartidor_id = ?
@@ -316,7 +321,7 @@ router.post('/recalcular-pendientes', async (req, res) => {
     const resultado = [];
     for (const liquidacion of liquidaciones) {
       const [pedidos] = await conn.query(
-        `SELECT id, tarifa_servicio, recargo_centro, comision_encargo, tipo_pago, pago_servicio_retiro, forma_pago_servicio
+        `SELECT id, tarifa_servicio, recargo_centro, descuento_promo, comision_encargo, tipo_pago, pago_servicio_retiro, forma_pago_servicio
          FROM pedidos WHERE liquidacion_id = ?`,
         [liquidacion.id]
       );

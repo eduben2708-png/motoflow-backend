@@ -113,6 +113,58 @@ function esRetiroEnElCentro(lat, lng) {
 // adelante sin tener que tocar nada más que este número.
 const PORCENTAJE_COMISION_ENCARGO = 0;
 
+// Promoción para clientes nuevos: descuento sobre el servicio (tarifa + recargo
+// de centro, nunca sobre el monto de la compra de un encargo) en sus primeros
+// pedidos. Aplica a clientes que nunca pidieron (o que solo pidieron con esta
+// promo). El descuento lo absorbe JMMotocourier: tarifa_servicio y
+// recargo_centro se guardan SIEMPRE completos (el repartidor cobra su 80%
+// sobre eso) y el descuento queda aparte en descuento_promo; "monto" es lo que
+// paga el cliente ya con el descuento.
+const PROMO_PORCENTAJE = 50;
+const PROMO_SERVICIOS_CON_DESCUENTO = 2;
+// Último día de la promo (inclusive, hora de Paraguay). Se puede cambiar sin
+// tocar el código con la variable PROMO_PRIMEROS_HASTA (AAAA-MM-DD) en Render.
+const PROMO_HASTA = process.env.PROMO_PRIMEROS_HASTA || '2026-12-05';
+
+function fechaActualEnParaguay() {
+  // 'en-CA' da el formato AAAA-MM-DD.
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Asuncion',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+}
+
+function promoVigente() {
+  return fechaActualEnParaguay() <= PROMO_HASTA;
+}
+
+// Cuántos servicios con descuento le quedan a un cliente. Los pedidos
+// cancelados no cuentan (ni como pedido anterior ni como descuento usado).
+async function estadoPromoCliente(conn, clienteId) {
+  const sinPromo = { activa: promoVigente(), restantes: 0, porcentaje: PROMO_PORCENTAJE, hasta: PROMO_HASTA };
+  if (!sinPromo.activa || !clienteId) return sinPromo;
+
+  const [usuarios] = await conn.query('SELECT rol FROM usuarios WHERE id = ?', [clienteId]);
+  if (usuarios.length === 0 || usuarios[0].rol !== 'cliente') return sinPromo;
+
+  const [filas] = await conn.query(
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN descuento_promo > 0 THEN 1 ELSE 0 END), 0) AS con_promo
+     FROM pedidos
+     WHERE cliente_id = ? AND estado != 'cancelado'`,
+    [clienteId]
+  );
+  const total = Number(filas[0].total || 0);
+  const conPromo = Number(filas[0].con_promo || 0);
+
+  // Si ya hizo algún pedido sin descuento, no es un cliente nuevo.
+  if (total !== conPromo) return sinPromo;
+
+  return { ...sinPromo, restantes: Math.max(0, PROMO_SERVICIOS_CON_DESCUENTO - conPromo) };
+}
+
 // GET /api/pedidos
 router.get('/', async (req, res) => {
   try {
@@ -127,6 +179,21 @@ router.get('/', async (req, res) => {
     res.json(pedidos);
   } catch (error) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// GET /api/pedidos/promo?cliente_id=ID
+// Para que la app muestre el cartel y el precio con descuento.
+router.get('/promo', async (req, res) => {
+  let conn;
+  try {
+    conn = await pool.getConnection();
+    const estado = await estadoPromoCliente(conn, Number(req.query.cliente_id));
+    res.json(estado);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  } finally {
+    if (conn) conn.release();
   }
 });
 
@@ -211,7 +278,7 @@ router.get('/financiero', async (req, res) => {
     conn = await pool.getConnection();
     const [pedidos] = await conn.query(
       `SELECT p.id, p.fecha_creacion, p.tipo, p.tarifa_servicio, p.recargo_centro, p.comision_encargo,
-              p.pago_servicio_retiro, p.tipo_pago, p.forma_pago_servicio, p.repartidor_id,
+              p.descuento_promo, p.pago_servicio_retiro, p.tipo_pago, p.forma_pago_servicio, p.repartidor_id,
               uc.nombre AS cliente_nombre
        FROM pedidos p
        LEFT JOIN usuarios uc ON p.cliente_id = uc.id
@@ -224,9 +291,11 @@ router.get('/financiero', async (req, res) => {
     const totalesPorMetodo = { efectivo: 0, transferencia: 0, qr: 0, app: 0, sin_definir: 0 };
 
     const historial = pedidos.map(pedido => {
+      // Lo que se cobró de verdad por el servicio: la promo ya viene descontada.
       const montoServicio = Number(pedido.tarifa_servicio || 0)
         + Number(pedido.recargo_centro || 0)
-        + Number(pedido.comision_encargo || 0);
+        + Number(pedido.comision_encargo || 0)
+        - Number(pedido.descuento_promo || 0);
 
       // La tarifa de JMMotocourier la cobra el repartidor al vendedor (al
       // retirar, si tildó esa opción) o al destinatario (al entregar). Hay
@@ -557,6 +626,15 @@ router.post('/', async (req, res) => {
       });
     }
 
+    // Promo de clientes nuevos: el descuento se calcula acá (el servidor manda,
+    // el frontend solo lo muestra). tarifa_servicio y recargo_centro quedan
+    // completos para las liquidaciones; el cliente paga montoACobrar.
+    const estadoPromo = await estadoPromoCliente(conn, Number(cliente_id));
+    const descuentoPromo = estadoPromo.restantes > 0
+      ? Math.round((detalleTarifa.tarifaServicio + recargoCentro) * PROMO_PORCENTAJE / 100)
+      : 0;
+    const montoACobrar = montoTotal - descuentoPromo;
+
     // Guardamos las direcciones completas con el nombre del negocio si fue ingresado
     const dirOrigenFinal = origen_nombre ? `${origen_nombre} (${origen_direccion || ''})` : origen_direccion;
     const dirDestinoFinal = destino_nombre ? `${destino_nombre} (${destino_direccion || ''})` : destino_direccion;
@@ -567,15 +645,15 @@ router.post('/', async (req, res) => {
         origen_lat, origen_lng, destino_lat, destino_lng, monto, tipo_pago,
         distancia_km, tarifa_base, km_adicionales, costo_km_adicionales,
         monto_compra, comision_encargo, tarifa_servicio, estado, telefono_destinatario,
-        recargo_centro, pago_servicio_retiro
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        recargo_centro, pago_servicio_retiro, descuento_promo
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         cliente_id, tipo, dirOrigenFinal, dirDestinoFinal,
-        origenLat, origenLng, destinoLat, destinoLng, montoTotal, 'pendiente',
+        origenLat, origenLng, destinoLat, destinoLng, montoACobrar, 'pendiente',
         detalleTarifa.distanciaKm, detalleTarifa.tarifaBase, detalleTarifa.kmAdicionales,
         detalleTarifa.costoKmAdicionales, montoCompra, comisionEncargo,
         detalleTarifa.tarifaServicio, 'pendiente', telefonoDestinatario,
-        recargoCentro, pagoServicioRetiro
+        recargoCentro, pagoServicioRetiro, descuentoPromo
       ]
     );
 
@@ -583,7 +661,8 @@ router.post('/', async (req, res) => {
 
     res.json({
       id: result.insertId,
-      monto_total: montoTotal,
+      monto_total: montoACobrar,
+      descuento_promo: descuentoPromo,
       ...detalleTarifa,
       montoCompra,
       comisionEncargo,

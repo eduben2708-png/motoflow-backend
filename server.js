@@ -219,6 +219,16 @@ async function crearTablaPedidos() {
       // Ya existe la columna: es esperable en cada reinicio a partir del primero.
     }
 
+    // Descuento de la promo de clientes nuevos (ver PROMO_* en routes/pedidos.js).
+    // tarifa_servicio y recargo_centro quedan completos; acá se guarda cuánto
+    // se le descontó al cliente (lo absorbe JMMotocourier).
+    try {
+      await conn.query('ALTER TABLE pedidos ADD COLUMN descuento_promo DECIMAL(10, 2) NOT NULL DEFAULT 0');
+      console.log('✓ Columna "descuento_promo" agregada a "pedidos"');
+    } catch (error) {
+      // Ya existe la columna: es esperable en cada reinicio a partir del primero.
+    }
+
     // Caso "el vendedor ya arregla el pago del servicio directo con el
     // repartidor al momento de retirar" (por ejemplo, en mano), y por eso no
     // corresponde cobrárselo al destinatario al entregar. pago_servicio_retiro
